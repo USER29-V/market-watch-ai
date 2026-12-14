@@ -1,6 +1,10 @@
 
 import streamlit as st
 import pandas as pd
+import requests
+
+from datetime import datetime, time
+from zoneinfo import ZoneInfo
 
 # --------------------------------------------------
 # PAGE CONFIGURATION
@@ -14,6 +18,28 @@ st.set_page_config(
 )
 
 # --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
+
+GROWW_BASE_URL = "https://api.groww.in/v1"
+HEADERS_VERSION = "1.0"
+
+DEFAULT_STOCKS = [
+    "RELIANCE",
+    "HDFCBANK",
+    "ICICIBANK",
+    "INFY",
+    "TCS",
+    "SBIN"
+]
+
+ALL_STOCKS = [
+    "RELIANCE", "HDFCBANK", "ICICIBANK", "INFY",
+    "TCS", "SBIN", "ITC", "BHARTIARTL",
+    "LT", "AXISBANK"
+]
+
+# --------------------------------------------------
 # CUSTOM DARK THEME
 # --------------------------------------------------
 
@@ -23,29 +49,131 @@ st.markdown("""
     background-color: #0b1020;
     color: #ffffff;
 }
-
 [data-testid="stMetric"] {
     background-color: #172033;
     padding: 18px;
     border-radius: 12px;
     border: 1px solid #26334d;
 }
-
 [data-testid="stSidebar"] {
     background-color: #111827;
 }
-
 .stButton button {
     border-radius: 8px;
     font-weight: bold;
 }
-
 h1, h2, h3 {
     color: #ffffff;
 }
-
 </style>
 """, unsafe_allow_html=True)
+
+# --------------------------------------------------
+# GROWW AUTHENTICATION
+# --------------------------------------------------
+
+def get_groww_token():
+    try:
+        return st.secrets["GROWW_ACCESS_TOKEN"]
+    except Exception:
+        return None
+
+
+# --------------------------------------------------
+# GROWW API REQUEST
+# --------------------------------------------------
+
+def groww_get(endpoint, params, token):
+
+    headers = {
+        "Accept": "application/json",
+        "Authorization": f"Bearer {token}",
+        "X-API-VERSION": HEADERS_VERSION
+    }
+
+    response = requests.get(
+        f"{GROWW_BASE_URL}/{endpoint}",
+        headers=headers,
+        params=params,
+        timeout=15
+    )
+
+    response.raise_for_status()
+
+    result = response.json()
+
+    if result.get("status") == "FAILURE":
+        error = result.get("error", {})
+        raise Exception(
+            error.get("message", "Groww API request failed")
+        )
+
+    return result.get("payload", {})
+
+
+# --------------------------------------------------
+# FETCH INDEX QUOTES
+# --------------------------------------------------
+
+def get_index_quote(symbol, token):
+
+    params = {
+        "exchange": "NSE",
+        "segment": "CASH",
+        "trading_symbol": symbol
+    }
+
+    return groww_get(
+        "live-data/quote",
+        params,
+        token
+    )
+
+
+# --------------------------------------------------
+# FETCH MULTIPLE STOCK PRICES
+# --------------------------------------------------
+
+def get_stock_prices(stocks, token):
+
+    if not stocks:
+        return {}
+
+    exchange_symbols = ",".join(
+        [f"NSE_{stock}" for stock in stocks]
+    )
+
+    params = {
+        "segment": "CASH",
+        "exchange_symbols": exchange_symbols
+    }
+
+    return groww_get(
+        "live-data/ltp",
+        params,
+        token
+    )
+
+
+# --------------------------------------------------
+# MARKET CLOCK
+# --------------------------------------------------
+
+def get_market_clock():
+
+    now = datetime.now(
+        ZoneInfo("Asia/Kolkata")
+    )
+
+    current_time = now.time()
+
+    market_hours = (
+        now.weekday() < 5
+        and time(9, 15) <= current_time <= time(15, 30)
+    )
+
+    return now, market_hours
+
 
 # --------------------------------------------------
 # HEADER
@@ -54,11 +182,32 @@ h1, h2, h3 {
 st.title("📈 MARKET WATCH AI")
 
 st.caption(
-    "Indian Stock Market | AI Intraday Analysis Dashboard"
+    "Indian Stock Market | Groww Live Data Dashboard"
 )
 
-st.warning(
-    "DEMO MODE: Live NSE market data is not connected yet."
+token = get_groww_token()
+
+now, market_hours = get_market_clock()
+
+if token:
+    st.success("Groww API token configured")
+else:
+    st.error(
+        "Groww token not found. Check Streamlit Settings → Secrets."
+    )
+
+if market_hours:
+    st.info(
+        "Within NSE regular trading hours (clock-based check; "
+        "does not account for exchange holidays)."
+    )
+else:
+    st.info(
+        "Outside NSE regular trading hours or an exchange holiday."
+    )
+
+st.caption(
+    f"India time: {now.strftime('%d-%m-%Y %I:%M:%S %p')}"
 )
 
 # --------------------------------------------------
@@ -67,7 +216,7 @@ st.warning(
 
 st.sidebar.title("⚙️ Settings")
 
-st.sidebar.info("Market Watch AI v1.0")
+st.sidebar.info("Market Watch AI v2.0")
 
 page = st.sidebar.radio(
     "Navigation",
@@ -81,9 +230,83 @@ page = st.sidebar.radio(
 
 st.sidebar.divider()
 
+st.sidebar.caption("Educational trading tool")
+
 st.sidebar.caption(
-    "Educational trading tool"
+    "Groww integration: Market data only"
 )
+
+# --------------------------------------------------
+# REFRESH CONTROL
+# --------------------------------------------------
+
+refresh = st.button(
+    "🔄 Refresh Market Data",
+    use_container_width=True
+)
+
+# --------------------------------------------------
+# FETCH MARKET DATA
+# --------------------------------------------------
+
+@st.cache_data(ttl=15, show_spinner=False)
+def cached_stock_prices(stocks, token):
+
+    return get_stock_prices(
+        list(stocks),
+        token
+    )
+
+
+def load_stock_prices(stocks):
+
+    if not token:
+        return None, "Groww token is missing."
+
+    try:
+        prices = cached_stock_prices(
+            tuple(stocks),
+            token
+        )
+        return prices, None
+
+    except requests.exceptions.HTTPError as error:
+
+        if error.response is not None:
+            if error.response.status_code == 401:
+                return None, (
+                    "Groww token is invalid or expired. "
+                    "Generate a fresh access token."
+                )
+
+        return None, f"Groww API HTTP error: {error}"
+
+    except Exception as error:
+        return None, str(error)
+
+
+def load_index(symbol):
+
+    if not token:
+        return None, "Groww token is missing."
+
+    try:
+        return get_index_quote(symbol, token), None
+
+    except requests.exceptions.HTTPError as error:
+
+        if error.response is not None:
+            if error.response.status_code == 401:
+                return None, "Groww access token expired."
+
+        return None, str(error)
+
+    except Exception as error:
+        return None, str(error)
+
+
+if refresh:
+    st.cache_data.clear()
 
 # --------------------------------------------------
 # DASHBOARD
@@ -95,53 +318,111 @@ if page == "Dashboard":
 
     col1, col2, col3 = st.columns(3)
 
-    col1.metric(
-        "NIFTY 50",
-        "Not connected"
-    )
+    nifty = None
+    banknifty = None
+    index_errors = []
 
-    col2.metric(
-        "BANK NIFTY",
-        "Not connected"
-    )
+    if token:
+
+        with st.spinner("Fetching index data from Groww..."):
+
+            nifty, nifty_error = load_index("NIFTY")
+
+            banknifty, bank_error = load_index("BANKNIFTY")
+
+            if nifty_error:
+                index_errors.append(
+                    f"NIFTY: {nifty_error}"
+                )
+
+            if bank_error:
+                index_errors.append(
+                    f"BANK NIFTY: {bank_error}"
+                )
+
+    if nifty:
+        col1.metric(
+            "NIFTY 50",
+            f"₹{nifty.get('last_price', 0):,.2f}",
+            f"{nifty.get('day_change_perc', 0):.2f}%"
+        )
+    else:
+        col1.metric("NIFTY 50", "Unavailable")
+
+    if banknifty:
+        col2.metric(
+            "BANK NIFTY",
+            f"₹{banknifty.get('last_price', 0):,.2f}",
+            f"{banknifty.get('day_change_perc', 0):.2f}%"
+        )
+    else:
+        col2.metric("BANK NIFTY", "Unavailable")
 
     col3.metric(
-        "Market Status",
-        "Demo"
+        "Market Clock",
+        "Within hours" if market_hours else "Outside hours"
     )
+
+    for error in index_errors:
+        st.warning(error)
 
     st.divider()
 
     st.subheader("📌 Today's Watchlist")
 
-    watchlist = pd.DataFrame({
-        "Stock": [
-            "RELIANCE",
-            "HDFCBANK",
-            "ICICIBANK",
-            "INFY",
-            "TCS",
-            "SBIN"
-        ],
-        "Signal": ["WAIT"] * 6,
-        "Entry": ["—"] * 6,
-        "Stop Loss": ["—"] * 6,
-        "Target": ["—"] * 6
-    })
-
-    st.dataframe(
-        watchlist,
-        use_container_width=True,
-        hide_index=True
+    stock_data, stock_error = load_stock_prices(
+        DEFAULT_STOCKS
     )
+
+    if stock_data is not None:
+
+        rows = []
+
+        for stock in DEFAULT_STOCKS:
+
+            price = stock_data.get(
+                f"NSE_{stock}"
+            )
+
+            rows.append({
+                "Stock": stock,
+                "Last Traded Price": (
+                    f"₹{float(price):,.2f}"
+                    if price is not None else "Unavailable"
+                ),
+                "Signal": "WAIT"
+            })
+
+        st.dataframe(
+            pd.DataFrame(rows),
+            use_container_width=True,
+            hide_index=True
+        )
+
+        st.success("Stock prices fetched from Groww.")
+
+    else:
+
+        st.warning(stock_error)
+
+        st.dataframe(
+            pd.DataFrame({
+                "Stock": DEFAULT_STOCKS,
+                "Last Traded Price": ["—"] * len(DEFAULT_STOCKS),
+                "Signal": ["WAIT"] * len(DEFAULT_STOCKS)
+            }),
+            use_container_width=True,
+            hide_index=True
+        )
 
     st.divider()
 
     st.subheader("🤖 AI Market Analysis")
 
     st.info(
-        "Live market analysis will be available "
-        "after broker API integration."
+        "Live prices are connected through Groww. "
+        "Technical analysis and validated trade setups "
+        "will be added as a separate development step."
     )
 
 # --------------------------------------------------
@@ -152,34 +433,46 @@ elif page == "Stock Watchlist":
 
     st.subheader("📊 Stock Watchlist")
 
-    stocks = [
-        "RELIANCE",
-        "HDFCBANK",
-        "ICICIBANK",
-        "INFY",
-        "TCS",
-        "SBIN",
-        "ITC",
-        "BHARTIARTL",
-        "LT",
-        "AXISBANK"
-    ]
-
     selected_stocks = st.multiselect(
         "Select stocks to monitor",
-        stocks,
-        default=stocks[:5]
+        ALL_STOCKS,
+        default=DEFAULT_STOCKS
     )
 
-    st.write("Selected stocks:")
+    if st.button("Fetch Selected Stock Prices"):
 
-    for stock in selected_stocks:
-        st.write(f"• {stock}")
+        st.cache_data.clear()
 
-    st.warning(
-        "Stock prices are not connected yet. "
-        "This is a watchlist, not a live scanner."
-    )
+        prices, error = load_stock_prices(
+            selected_stocks
+        )
+
+        if error:
+            st.error(error)
+
+        elif prices is not None:
+
+            rows = []
+
+            for stock in selected_stocks:
+
+                price = prices.get(
+                    f"NSE_{stock}"
+                )
+
+                rows.append({
+                    "Stock": stock,
+                    "Last Traded Price": (
+                        f"₹{float(price):,.2f}"
+                        if price is not None else "Unavailable"
+                    )
+                })
+
+            st.dataframe(
+                pd.DataFrame(rows),
+                use_container_width=True,
+                hide_index=True
+            )
 
 # --------------------------------------------------
 # RISK CALCULATOR
@@ -193,7 +486,7 @@ elif page == "Risk Calculator":
         "Trading Capital (₹)",
         min_value=1000,
         max_value=100000,
-        value=1000,
+        value=5000,
         step=500
     )
 
@@ -283,8 +576,8 @@ elif page == "Risk Calculator":
     else:
 
         st.error(
-            "Check your prices. Stop-loss must be below entry "
-            "and target must be above entry."
+            "Stop-loss must be below entry and target "
+            "must be above entry."
         )
 
 # --------------------------------------------------
@@ -296,7 +589,8 @@ elif page == "Trade Signals":
     st.subheader("🎯 AI Trade Signals")
 
     st.info(
-        "No live trade signals available yet."
+        "Live price data is available separately. "
+        "Validated technical signals have not been implemented yet."
     )
 
     st.write("Planned signal information:")
@@ -310,8 +604,7 @@ elif page == "Trade Signals":
     st.write("• Suggested quantity")
 
     st.warning(
-        "Signals will only be generated after "
-        "reliable market data integration."
+        "No automatic trading or order placement is enabled."
     )
 
 # --------------------------------------------------
@@ -321,6 +614,6 @@ elif page == "Trade Signals":
 st.divider()
 
 st.caption(
-    "Market Watch AI v1.0 | Built for learning and analysis | "
-    "Not investment advice"
+    "Market Watch AI v2.0 | Groww Market Data Integration | "
+    "Educational tool – Not investment advice"
 )
